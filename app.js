@@ -374,6 +374,63 @@ function formatBotText(text) {
 }
 
 /* =========================================================
+   AUTOMATIC RATIO  (reads the prompt and switches the chip)
+   ========================================================= */
+const SUPPORTED_RATIOS = [['1 / 1', 1], ['4 / 5', 0.8], ['3 / 4', 0.75], ['16 / 9', 16 / 9], ['9 / 16', 9 / 16]];
+const COMMON_PAIRS = new Set(['1:1', '4:5', '5:4', '3:4', '4:3', '2:3', '3:2', '16:9', '9:16', '21:9', '9:21', '16:10', '10:16']);
+const RATIO_KEYWORDS = [
+  [/\binstagram\s+(?:story|stories|reels?)\b|\btik\s?tok\b|\bsnapchat\b|\bwhatsapp\s+status\b|\b(?:phone|mobile)\s+wallpaper\b|\bvertical\s+(?:video|format)\b|\bstory\s+format\b/i, '9 / 16', 'a story / vertical format'],
+  [/\byoutube\b|\bthumbnail\b|\bwidescreen\b|\bdesktop\s+wallpaper\b|\bpresentation\s+slide\b|\b(?:website|web|facebook|linkedin)\s+(?:banner|cover)\b|\btwitter\s+header\b|\blandscape\s+(?:format|orientation|image|photo|version)\b/i, '16 / 9', 'a wide format'],
+  [/\bpinterest\b/i, '3 / 4', 'Pinterest'],
+  [/\binstagram\s+(?:post|feed)\b|\bportrait\s+(?:format|orientation|image|photo|version)\b/i, '4 / 5', 'a portrait format'],
+  [/\bsquare\s+(?:format|image|photo|picture|crop|post|canvas|ratio|version)\b|\bprofile\s+(?:picture|photo)\b|\bavatar\b|\balbum\s+cover\b|\bapp\s+icon\b/i, '1 / 1', 'a square format'],
+];
+
+function nearestRatio(value) {
+  let best = null, bestD = Infinity;
+  for (const [label, r] of SUPPORTED_RATIOS) {
+    const d = Math.abs(Math.log(value / r)) + (r === 1 ? 1e-9 : 0);   // on a tie prefer the non-square
+    if (d < bestD) { best = label; bestD = d; }
+  }
+  return best;
+}
+const ratioText = (label) => label.replace(/\s*\/\s*/, ':');
+
+/* Returns { ratio: '16 / 9', why: 'text for the toast' } or null. An explicit ratio beats a keyword. */
+function detectRatio(text) {
+  const t = String(text || '');
+  const make = (a, b, exactWhy) => {
+    const ratio = nearestRatio(a / b);
+    const exact = SUPPORTED_RATIOS.some(([l, r]) => l === ratio && Math.abs(r - a / b) < 0.02);
+    return { ratio, why: exact ? exactWhy : `${exactWhy}, the closest supported ratio` };
+  };
+  const num = '(\\d{1,2}(?:\\.\\d+)?)', sep = '\\s*(?::|\\/|x|×|by)\\s*';
+  // 1. "aspect ratio 16:9", "ratio of 3 by 4", "16:9 aspect"
+  let m = t.match(new RegExp(`(?:aspect[\\s-]*ratio|ratio)\\D{0,12}?${num}${sep}${num}`, 'i'))
+       || t.match(new RegExp(`${num}${sep}${num}\\s*(?:aspect|ratio)`, 'i'));
+  if (m && +m[1] > 0 && +m[2] > 0) return make(+m[1], +m[2], `${m[1]}:${m[2]}`);
+  // 2. pixel sizes such as 1920x1080
+  m = t.match(/\b(\d{3,5})\s*[x×]\s*(\d{3,5})\b/i);
+  if (m && +m[1] >= 64 && +m[2] >= 64) return make(+m[1], +m[2], `${m[1]}×${m[2]}`);
+  // 3. a bare common ratio such as 16:9 (not times like 10:30, not "3/4 view")
+  for (const mm of t.matchAll(new RegExp(`\\b${num}\\s*:\\s*${num}\\b`, 'g'))) {
+    if (COMMON_PAIRS.has(`${mm[1]}:${mm[2]}`)) return make(+mm[1], +mm[2], `${mm[1]}:${mm[2]}`);
+  }
+  // 4. keywords for common formats
+  for (const [re, ratio, why] of RATIO_KEYWORDS) if (re.test(t)) return { ratio, why };
+  return null;
+}
+
+function applyRatio(found) {
+  state.photoRatio = found.ratio;
+  document.querySelectorAll('#photoRatios .chip').forEach(c =>
+    c.classList.toggle('is-active', c.dataset.ratio === found.ratio));
+  renderPhoto();
+  persistCanvasState();
+  toast(`Switched to ${ratioText(found.ratio)} for ${found.why}.`);
+}
+
+/* =========================================================
    PERSISTENCE
    ========================================================= */
 const STORAGE_KEY = 'lumina_sessions_v1';
@@ -1130,6 +1187,9 @@ form.addEventListener('submit', async (e) => {
     toast('Comic mode still uses sample art. Switch to Photo to generate a real image.');
     return;
   }
+
+  const found = detectRatio(text);                 // "YouTube thumbnail", "16:9", "1920x1080"...
+  if (found && found.ratio !== state.photoRatio) applyRatio(found);
 
   const images = attachments.map(a => a.url);
   const styleImages = attachments.filter(a => a.mode === 'style').map(a => a.url);
